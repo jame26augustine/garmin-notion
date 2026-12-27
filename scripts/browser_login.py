@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Get Garmin OAuth tokens via real browser login (Playwright).
+"""Legacy garth OAuth browser login. Prefer scripts/generate_tokens.py.
 
-Bypasses the 429-blocked SSO programmatic endpoint by opening a real
-browser window. You log in manually (handles CAPTCHA, MFA, etc.),
-and the script captures the OAuth ticket automatically.
+garminconnect 0.3 uses DI tokens in garmin_tokens.json. The oauth1/oauth2
+files this script writes are no longer accepted by the sync.
 
 Usage:
     python scripts/browser_login.py

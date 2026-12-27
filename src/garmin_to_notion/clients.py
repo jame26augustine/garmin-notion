@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from garminconnect import Garmin as GarminClient
+from garminconnect import GarminConnectTooManyRequestsError
 from notion_client import Client as NotionClient
 
 from garmin_to_notion.config import Settings
@@ -18,6 +19,9 @@ from garmin_to_notion.config import Settings
 logger = logging.getLogger(__name__)
 
 TOKENSTORE_DIR = Path(os.getenv("GARMIN_TOKENSTORE", "~/.garmin_tokens")).expanduser()
+TOKEN_FILE_NAME = "garmin_tokens.json"
+LOGIN_ATTEMPTS = 4
+LOGIN_BACKOFF_SECONDS = (20, 45, 90)
 
 
 @dataclass
@@ -26,155 +30,152 @@ class Clients:
     notion: NotionClient
 
 
-def _load_tokens_from_env() -> dict | None:
-    """Load OAuth tokens from GARMIN_TOKENS env var (base64 JSON bundle)."""
-    raw = os.getenv("GARMIN_TOKENS", "").strip()
+def _decode_token_blob(raw: str) -> dict | None:
+    """Decode a GARMIN_TOKENS value as JSON or base64-encoded JSON."""
+    raw = (raw or "").strip()
     if not raw:
         return None
+
+    candidates = [raw]
     try:
-        data = json.loads(base64.b64decode(raw))
-        if "oauth1" in data and "oauth2" in data:
+        candidates.append(base64.b64decode(raw).decode("utf-8"))
+    except Exception:
+        pass
+
+    for candidate in candidates:
+        try:
+            data = json.loads(candidate)
+        except Exception:
+            continue
+        if isinstance(data, dict):
             return data
-    except Exception as e:
-        logger.warning("Failed to decode GARMIN_TOKENS: %s", e)
+    logger.warning("Failed to decode GARMIN_TOKENS")
     return None
 
 
-def _load_tokens_from_disk() -> dict | None:
-    """Load OAuth tokens from disk (saved by browser_login.py or previous runs)."""
-    oauth1_path = TOKENSTORE_DIR / "oauth1_token.json"
-    oauth2_path = TOKENSTORE_DIR / "oauth2_token.json"
-    if not oauth1_path.exists() or not oauth2_path.exists():
-        return None
+def _is_di_tokens(data: dict | None) -> bool:
+    """Return True when the payload is a garminconnect 0.3 DI token bundle."""
+    return bool(data and data.get("di_token") and data.get("di_refresh_token"))
+
+
+def _token_file() -> Path:
+    return TOKENSTORE_DIR / TOKEN_FILE_NAME
+
+
+def _cached_di_tokens_exist() -> bool:
+    path = _token_file()
+    if not path.exists():
+        return False
     try:
-        oauth1 = json.loads(oauth1_path.read_text())
-        oauth2 = json.loads(oauth2_path.read_text())
-        return {"oauth1": oauth1, "oauth2": oauth2}
+        return _is_di_tokens(json.loads(path.read_text()))
     except Exception as e:
-        logger.warning("Failed to load tokens from disk: %s", e)
-    return None
+        logger.warning("Failed to read cached Garmin tokens: %s", e)
+        return False
 
 
-def _save_tokens_to_disk(tokens: dict) -> None:
-    """Save OAuth tokens to disk for reuse across runs."""
+def _write_di_tokens(tokens: dict) -> None:
+    TOKENSTORE_DIR.mkdir(parents=True, exist_ok=True)
+    path = _token_file()
+    payload = {
+        "di_token": tokens["di_token"],
+        "di_refresh_token": tokens["di_refresh_token"],
+        "di_client_id": tokens.get("di_client_id"),
+    }
+    path.write_text(json.dumps(payload))
     try:
-        TOKENSTORE_DIR.mkdir(parents=True, exist_ok=True)
-        (TOKENSTORE_DIR / "oauth1_token.json").write_text(json.dumps(tokens["oauth1"], indent=2))
-        (TOKENSTORE_DIR / "oauth2_token.json").write_text(json.dumps(tokens["oauth2"], indent=2))
-        logger.info("Tokens saved to %s", TOKENSTORE_DIR)
-    except Exception as e:
-        logger.warning("Failed to save tokens: %s", e)
+        path.chmod(0o600)
+        TOKENSTORE_DIR.chmod(0o700)
+    except OSError:
+        pass
 
 
-def _init_garmin_with_tokens(tokens: dict) -> GarminClient:
-    """Initialize GarminClient using pre-obtained OAuth tokens (no SSO login)."""
-    import garth
+def _prepare_tokenstore() -> None:
+    """Prefer refreshed cache tokens; seed from GARMIN_TOKENS only on a miss.
 
-    # Use __init__ so all class-level URL attributes are set
-    garmin = GarminClient()
-    garmin.garth = garth.Client(domain=tokens["oauth1"].get("domain", "garmin.com"))
+    Garmin rotates the refresh token on every successful refresh, so a stale
+    secret must not overwrite a newer cached session. Legacy garth OAuth
+    bundles cannot be converted and are ignored.
+    """
+    if _cached_di_tokens_exist():
+        logger.info("Using cached Garmin DI tokens from %s", TOKENSTORE_DIR)
+        return
 
-    # Load OAuth1 token
-    oauth1 = tokens["oauth1"]
-    garmin.garth.oauth1_token = garth.sso.OAuth1Token(
-        oauth_token=oauth1["oauth_token"],
-        oauth_token_secret=oauth1["oauth_token_secret"],
-        mfa_token=oauth1.get("mfa_token"),
-        mfa_expiration_timestamp=oauth1.get("mfa_expiration_timestamp"),
-        domain=oauth1.get("domain", "garmin.com"),
-    )
+    data = _decode_token_blob(os.getenv("GARMIN_TOKENS", ""))
+    if _is_di_tokens(data):
+        _write_di_tokens(data)
+        logger.info("Loaded Garmin DI tokens from GARMIN_TOKENS secret")
+        return
 
-    # Load OAuth2 token
-    oauth2 = tokens["oauth2"]
-    garmin.garth.oauth2_token = garth.sso.OAuth2Token(
-        **{k: v for k, v in oauth2.items() if k in garth.sso.OAuth2Token.__dataclass_fields__}
-    )
+    if data and ("oauth1" in data or "oauth2" in data):
+        logger.warning(
+            "GARMIN_TOKENS uses the old garth OAuth format, which is no longer "
+            "supported. Falling back to credential login to create DI tokens."
+        )
 
-    # Load profile (socialProfile works with OAuth2 bearer tokens).
-    # Re-raise auth/rate-limit errors so init_clients can fall back to disk/email path.
-    try:
-        profile = garmin.garth.connectapi("/userprofile-service/socialProfile")
-        if profile and isinstance(profile, dict):
-            garmin.display_name = profile.get("displayName")
-            garmin.full_name = profile.get("fullName", profile.get("displayName"))
-    except Exception as e:
-        msg = str(e)
-        if "429" in msg or "401" in msg or "403" in msg:
+
+def _login_with_retry(garmin: GarminClient) -> None:
+    last_error: Exception | None = None
+    tokenstore = str(TOKENSTORE_DIR)
+
+    for attempt in range(1, LOGIN_ATTEMPTS + 1):
+        try:
+            status, _ = garmin.login(tokenstore)
+            if status == "needs_mfa":
+                logger.error(
+                    "Garmin MFA is required for this account. Generate DI tokens "
+                    "locally with scripts/generate_tokens.py and store them in "
+                    "the GARMIN_TOKENS secret, or complete MFA before retrying."
+                )
+                raise SystemExit(1)
+            return
+        except GarminConnectTooManyRequestsError as e:
+            last_error = e
+            if attempt >= LOGIN_ATTEMPTS:
+                break
+            delay = LOGIN_BACKOFF_SECONDS[min(attempt - 1, len(LOGIN_BACKOFF_SECONDS) - 1)]
+            logger.warning(
+                "Garmin rate-limited login (attempt %d/%d). Retrying in %ds.",
+                attempt,
+                LOGIN_ATTEMPTS,
+                delay,
+            )
+            time.sleep(delay)
+        except SystemExit:
             raise
-        garmin.display_name = None
-        garmin.full_name = None
+        except Exception as e:
+            logger.error("Failed to authenticate: %s", e)
+            raise SystemExit(1) from e
 
-    # Load settings
-    try:
-        settings = garmin.garth.connectapi("/userprofile-service/usersettings")
-        if settings and isinstance(settings, dict) and "userData" in settings:
-            garmin.unit_system = settings["userData"].get("measurementSystem")
-        else:
-            garmin.unit_system = None
-    except Exception as e:
-        msg = str(e)
-        if "429" in msg or "401" in msg or "403" in msg:
-            raise
-        garmin.unit_system = None
-
-    return garmin
+    logger.error(
+        "Garmin login still rate-limited after %d attempts: %s",
+        LOGIN_ATTEMPTS,
+        last_error,
+    )
+    raise SystemExit(1) from last_error
 
 
 def init_clients(settings: Settings) -> Clients:
     """Initialize and authenticate both Garmin and Notion clients.
 
     Auth priority:
-    1. GARMIN_TOKENS env var (base64 JSON bundle from browser_login.py)
-    2. Cached tokens on disk (~/.garmin_tokens)
-    3. Fresh credential login with retry + backoff (last resort)
+    1. Cached DI tokens on disk (refreshed by previous GitHub Actions runs)
+    2. GARMIN_TOKENS secret, if it holds a garminconnect 0.3 DI bundle
+    3. Credential login, which writes DI tokens for later runs
     """
     logger.info("Authenticating with Garmin Connect...")
+    _prepare_tokenstore()
 
-    # 1. Try GARMIN_TOKENS env var
-    tokens = _load_tokens_from_env()
-    if tokens:
-        try:
-            garmin = _init_garmin_with_tokens(tokens)
-            logger.info("Garmin auth successful (GARMIN_TOKENS secret, user: %s)", garmin.display_name)
-            _save_tokens_to_disk(tokens)
-            return Clients(garmin=garmin, notion=NotionClient(auth=settings.notion_token))
-        except Exception as e:
-            logger.warning("GARMIN_TOKENS failed: %s", e)
+    garmin = GarminClient(settings.garmin_email, settings.garmin_password)
+    _login_with_retry(garmin)
 
-    # 2. Try cached tokens on disk
-    tokens = _load_tokens_from_disk()
-    if tokens:
-        try:
-            garmin = _init_garmin_with_tokens(tokens)
-            logger.info("Garmin auth successful (cached tokens, user: %s)", garmin.display_name)
-            _save_tokens_to_disk(tokens)
-            return Clients(garmin=garmin, notion=NotionClient(auth=settings.notion_token))
-        except Exception as e:
-            logger.warning("Cached tokens failed: %s", e)
-
-    # 3. Fresh login with retry (last resort)
     try:
-        garmin = GarminClient(settings.garmin_email, settings.garmin_password)
-        garmin.login()
-        logger.info("Garmin auth successful (fresh login)")
-        # Save garth tokens for next time so subsequent runs skip SSO
-        try:
-            TOKENSTORE_DIR.mkdir(parents=True, exist_ok=True)
-            garmin.garth.dump(str(TOKENSTORE_DIR))
-            logger.info("Saved refreshed Garmin tokens to %s", TOKENSTORE_DIR)
-        except Exception as e:
-            logger.warning("Could not persist Garmin tokens after fresh login: %s", e)
-        return Clients(garmin=garmin, notion=NotionClient(auth=settings.notion_token))
+        garmin.client.dump(str(TOKENSTORE_DIR))
+        logger.info("Saved Garmin tokens to %s", TOKENSTORE_DIR)
     except Exception as e:
-        msg = str(e)
-        if "429" in msg:
-            logger.warning(
-                "Garmin SSO rate-limited (429). Skipping this run cleanly; "
-                "next scheduled run will retry. Do not manually re-run for at least 2-4 hours."
-            )
-            raise SystemExit(0) from e
-        logger.error("Failed to authenticate: %s", e)
-        raise SystemExit(1) from e
+        logger.warning("Could not persist Garmin tokens after login: %s", e)
+
+    logger.info("Garmin auth successful (user: %s)", garmin.display_name)
+    return Clients(garmin=garmin, notion=NotionClient(auth=settings.notion_token))
 
 
 def init_notion_only(settings: Settings) -> NotionClient:

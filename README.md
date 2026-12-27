@@ -4,7 +4,7 @@ Sync your Garmin fitness data to Notion databases. Runs twice a day, on GitHub A
 
 > This is a fork of [fly-labs/garmin-to-notion](https://github.com/fly-labs/garmin-to-notion) with enhancements. See [Fork Enhancements](#fork-enhancements) below.
 
-![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue)
+![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 ![Sync Status](https://github.com/bhanke-lab/garmin-notion/actions/workflows/sync.yml/badge.svg)
 
@@ -61,6 +61,7 @@ Every workflow run ends with `scripts/check_freshness.py`. It finds the Daily St
 
 - Fixed Garmin stress API key: `avgStressLevel` (not `overallStressLevel`, which returns NULL)
 - Garmin token cache saves under a unique key per run, so the save step no longer fails against an immutable key
+- GitHub Actions auth uses garminconnect 0.3 DI tokens, so scheduled syncs keep working when a Mac is off
 
 ### Performance
 
@@ -115,7 +116,7 @@ Go to your fork's Settings > Secrets and variables > Actions > Secrets and add:
 | `GARMIN_EMAIL` | Your Garmin Connect email |
 | `GARMIN_PASSWORD` | Your Garmin Connect password |
 | `NOTION_TOKEN` | Your Notion integration token |
-| `GARMIN_TOKENS` | Optional. Saved Garmin OAuth tokens so runs can reuse a session instead of logging in fresh |
+| `GARMIN_TOKENS` | Optional. Saved Garmin DI tokens (`garmin_tokens.json`, base64) so a cache miss can resume without a fresh login |
 
 ### Step 5: Set Variables (optional)
 
@@ -143,7 +144,7 @@ A repository variable named `SYNC_RUNNER` decides who does the work. The schedul
 
 With `SYNC_RUNNER` unset or set to `github`, the scheduled workflow syncs from a GitHub-hosted runner and then runs the freshness check. Nothing else to set up.
 
-The catch: hosted runners share Azure IP ranges with thousands of other workflows, including plenty of other Garmin sync forks, and Garmin rate-limits logins by source IP. Runs can fail with HTTP 429 through no fault of yours or your code's. The sync treats a 429 as a clean skip, and the freshness check decides whether it matters: occasional skips pass quietly, a pattern of skips that lets the data go stale turns the run red.
+Hosted runners share Azure IP ranges, and Garmin/Cloudflare can challenge datacenter logins. The sync uses garminconnect 0.3, which logs in with the current Garmin Connect session flow, impersonates a normal client TLS fingerprint, and reuses saved DI tokens so later runs refresh instead of logging in from scratch. A 429 is retried with backoff and fails the run if Garmin still refuses, so a skipped sync cannot hide behind a green check.
 
 ### Local mode
 
@@ -232,7 +233,7 @@ Activities, Personal Records, Daily Steps, Sleep, and Fitness Summary are synced
 | `GARMIN_EMAIL` | Your Garmin Connect email (required) |
 | `GARMIN_PASSWORD` | Your Garmin Connect password (required) |
 | `NOTION_TOKEN` | Your Notion integration token (required) |
-| `GARMIN_TOKENS` | Saved Garmin OAuth tokens (optional) |
+| `GARMIN_TOKENS` | Saved Garmin DI tokens (optional) |
 
 ### GitHub Variables (optional)
 
@@ -262,7 +263,7 @@ If auto-discovery doesn't work, you can set these as secrets:
 For one-off manual runs. The scheduled local setup is covered in [Where the Sync Runs](#where-the-sync-runs).
 
 ```bash
-# install dependencies
+# install dependencies (Python 3.12+)
 pip install -r requirements.txt
 
 # copy and configure environment
@@ -364,7 +365,7 @@ Make sure the Notion integration is connected to the Fitness Tracker page (not i
 
 ### Rate limiting (HTTP 429)
 
-Garmin rate-limits login attempts by source IP, and GitHub-hosted runners share Azure IP ranges with everyone else's workflows, including other Garmin sync forks. A 429 on Actions is environmental, not a bug in your setup. The sync skips the run cleanly and the freshness check tracks whether it matters. Do not manually re-run for 2 to 4 hours; every attempt is another login against a hot limit. If 429s persist for days and the freshness check goes red, switch to local mode (see [Where the Sync Runs](#where-the-sync-runs)). The same code that 429s from a datacenter logs in fine from a home or office connection.
+Garmin and Cloudflare can still 429 GitHub-hosted runners. The sync retries with backoff and then fails the run, so a blocked login is visible immediately. Cached DI tokens keep later runs off the login endpoints. If 429s persist after this library upgrade, wait for the next scheduled run rather than hammering Retry. Local mode remains available, but GitHub mode is the supported unattended path.
 
 ### The freshness check fails
 
